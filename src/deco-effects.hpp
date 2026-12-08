@@ -3,6 +3,7 @@
 #include <wayfire/core.hpp>
 #include <wayfire/opengl.hpp>
 #include <map>
+#include <memory>
 #include <GLES3/gl32.h>
 #include <wayfire/scene-render.hpp>
 
@@ -10,6 +11,7 @@ namespace wf
 {
 namespace pixdecor
 {
+struct shared_effect_t;
 class smoke_t
 {
     /** background effects */
@@ -20,6 +22,10 @@ class smoke_t
         advect1_program, advect2_program, render_program, render_overlay_program,
         texture, b0u, b0v, b0d, b1u, b1v, b1d, neural_network_tex;
 
+    bool shared_producer;
+    std::shared_ptr<shared_effect_t> shared_effect;
+    wf::option_wrapper_t<bool> shared_shader{"pixdecor/shared_shader"};
+
     int saved_width = -1, saved_height = -1;
 
     wf::option_wrapper_t<std::string> effect_type{"pixdecor/effect_type"};
@@ -28,7 +34,7 @@ class smoke_t
     wf::option_wrapper_t<int> rounded_corner_radius{"pixdecor/rounded_corner_radius"};
 
   public:
-    smoke_t();
+    smoke_t(bool shared_producer = false);
     ~smoke_t();
 
     void run_shader(GLuint program, int width, int height, int title_height, int border_size, int radius);
@@ -37,7 +43,7 @@ class smoke_t
 
     void step_effect(const wf::scene::render_instruction_t& data, wf::geometry_t rectangle,
         bool ink, wf::pointf_t p, wf::color_t decor_color, wf::color_t shadow_color, wf::color_t effect_color,
-        int title_height, int border_size, int shadow_radius);
+        int title_height, int border_size, int shadow_radius, wf::output_t *output = nullptr);
     void render_effect(const wf::scene::render_instruction_t& data, wf::geometry_t rectangle);
     void recreate_textures(wf::geometry_t rectangle);
     void create_programs();

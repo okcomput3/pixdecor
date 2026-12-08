@@ -56,6 +56,7 @@ class wayfire_pixdecor : public wf::plugin_interface_t
     wf::option_wrapper_t<std::string> always_decorate_string{"pixdecor/always_decorate"};
     wf::option_wrapper_t<std::string> effect_type{"pixdecor/effect_type"};
     wf::option_wrapper_t<std::string> overlay_engine{"pixdecor/overlay_engine"};
+    wf::option_wrapper_t<bool> shared_shader{"pixdecor/shared_shader"};
     wf::option_wrapper_t<bool> effect_animate{"pixdecor/animate"};
     wf::option_wrapper_t<int> rounded_corner_radius{"pixdecor/rounded_corner_radius"};
     wf::option_wrapper_t<int> shadow_radius{"pixdecor/shadow_radius"};
@@ -400,6 +401,7 @@ class wayfire_pixdecor : public wf::plugin_interface_t
         titlebar.set_callback([=] {recreate_frames();});
         effect_type.set_callback([=] {option_changed_cb(false, false);});
         overlay_engine.set_callback([=] {option_changed_cb(true, false);recreate_frames();});
+        shared_shader.set_callback([=] {option_changed_cb(false, false);});
         effect_animate.set_callback([=] {option_changed_cb(false, false);});
         button_color.set_callback([=] {recreate_frames();});
         button_line_thickness.set_callback([=] {recreate_frames();});

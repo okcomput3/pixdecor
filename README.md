@@ -18,3 +18,13 @@ Restart wayfire.
 ## Running
 
 Disable other decorator plugins and enable pixdecor plugin in core section of `wayfire.ini`.
+
+## Shared fullscreen shader
+
+Enable **Shared Fullscreen Shader** to compute a procedural material once per
+output frame and reuse it across decorations. The default is off. Each window
+receives a uniformly scaled centre crop using a GPU framebuffer copy; corners
+and shadows still use the existing per-window overlay. Smoke and Ink keep their
+independent interactive simulations. Sharing changes the material's scale and
+can help with many windows, but a fullscreen source may cost more for a few
+small decorations. This does not share window textures or change client content.

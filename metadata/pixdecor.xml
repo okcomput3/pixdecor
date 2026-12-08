@@ -182,6 +182,11 @@
 				<_long>Color of the titlebar background effect.</_long>
 				<default>0.88 0.11 0.14 1.0</default>
 			</option>
+			<option name="shared_shader" type="bool">
+				<_short>Shared Fullscreen Shader</_short>
+				<_long>Render procedural effects once per output frame and reuse a uniformly scaled centre crop for each decoration. Corners and shadows remain per window. Smoke and Ink retain their independent interactive simulations. May change the material scale; most useful with many windows.</_long>
+				<default>false</default>
+			</option>
 			<option name="animate" type="bool">
 				<_short>Animate Effects</_short>
 				<_long>WARNING: Enabling this option can use lots of system resources. Enables animating and constant repainting of window decorations.</_long>

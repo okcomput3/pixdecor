@@ -307,10 +307,12 @@ class simple_decoration_node_t : public wf::scene::node_t, public wf::pointer_in
         {
             auto offset = self->get_offset();
             wf::geometry_t rectangle = wf::construct_box(wf::pointf_t{offset}, self->size);
+            wf::output_t *output     = nullptr;
             bool activated = false;
             bool maximized = false;
             if (auto view = self->_view.lock())
             {
+                output    = view->get_output();
                 activated = view->activated;
                 maximized = maximized_shadows ? false : view->pending_tiled_edges();
             }
@@ -321,7 +323,8 @@ class simple_decoration_node_t : public wf::scene::node_t, public wf::pointer_in
                     self->current_cursor_position, self->theme.get_decor_color(activated),
                     self->theme.get_shadow_color(activated), effect_color,
                     self->theme.get_title_height(), self->theme.get_border_size(),
-                    (std::string(overlay_engine) == "rounded_corners" && !maximized) ? shadow_radius : 0);
+                    (std::string(
+                        overlay_engine) == "rounded_corners" && !maximized) ? shadow_radius : 0, output);
             }
 
             self->render_region(data, offset);

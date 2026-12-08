@@ -35,10 +35,78 @@
 #include "smoke-shaders.hpp"
 
 
+#include <wayfire/output.hpp>
+#include <wayfire/render-manager.hpp>
+#include <wayfire/output-layout.hpp>
+#include <wayfire/signal-definitions.hpp>
+
 namespace wf
 {
 namespace pixdecor
 {
+// Weak ownership releases the fullscreen source when its last decoration leaves.
+struct shared_effect_t
+{
+    smoke_t source{true};
+    wf::output_t *output;
+    bool rendered = false, animated = false;
+    wf::dimensions_t size{};
+    std::string effect;
+    wf::signal::connection_t<wf::frame_done_signal> frame_done =
+        [this] (auto)
+    {
+        if (animated)
+        {
+            rendered = false;
+        }
+    };
+    wf::signal::connection_t<wf::output_pre_remove_signal> removed =
+        [this] (auto ev)
+    {
+        if (ev->output == output)
+        {
+            output = nullptr;
+        }
+    };
+    explicit shared_effect_t(wf::output_t *output) : output(output)
+    {
+        output->connect(&frame_done);
+        wf::get_core().output_layout->connect(&removed);
+    }
+
+    ~shared_effect_t()
+    {
+        wf::gles::run_in_context([&]
+        {
+            source.destroy_programs();
+            source.destroy_textures();
+        });
+    }
+};
+
+static std::shared_ptr<shared_effect_t> acquire_shared_effect(wf::output_t *output)
+{
+    static std::map<wf::output_t*, std::weak_ptr<shared_effect_t>> cache;
+    for (auto it = cache.begin(); it != cache.end();)
+    {
+        if (it->second.expired())
+        {
+            it = cache.erase(it);
+        } else
+        {
+            ++it;
+        }
+    }
+
+    auto result = cache[output].lock();
+    if (!result || (result->output != output))
+    {
+        cache[output] = result = std::make_shared<shared_effect_t>(output);
+    }
+
+    return result;
+}
+
 static std::string stitch_smoke_shader(const std::string& source)
 {
     return smoke_header + source + effect_run_for_region_main;
@@ -2213,7 +2281,7 @@ void smoke_t::create_programs()
     });
 }
 
-smoke_t::smoke_t()
+smoke_t::smoke_t(bool shared_producer) : shared_producer(shared_producer)
 {
     motion_program = diffuse1_program = diffuse2_program = project1_program =
         project2_program     = project3_program = project4_program = project5_program =
@@ -2413,12 +2481,52 @@ void smoke_t::recreate_textures(wf::geometry_t rectangle)
 
 void smoke_t::step_effect(const wf::scene::render_instruction_t& data, wf::geometry_t rectangle,
     bool ink, wf::pointf_t p, wf::color_t decor_color, wf::color_t shadow_color, wf::color_t effect_color,
-    int title_height, int border_size, int shadow_radius)
+    int title_height, int border_size, int shadow_radius, wf::output_t *output)
 {
     bool smoke = (std::string(effect_type) == "smoke") || (std::string(effect_type) == "ink");
     if ((rectangle.width <= 0) || (rectangle.height <= 0))
     {
         return;
+    }
+
+    if (!shared_producer && shared_shader && output && !smoke && (std::string(effect_type) != "none"))
+    {
+        if (!shared_effect || (shared_effect->output != output))
+        {
+            shared_effect = acquire_shared_effect(output);
+        }
+
+        auto size = wf::dimensions(output->get_relative_geometry());
+        if ((size.width <= 0) || (size.height <= 0))
+        {
+            return;
+        }
+
+        if (shared_effect->effect != std::string(effect_type))
+        {
+            shared_effect->source.effect_updated();
+            shared_effect->effect   = effect_type;
+            shared_effect->rendered = false;
+        }
+
+        if ((shared_effect->size != size) || (shared_effect->animated != bool(effect_animate)))
+        {
+            shared_effect->rendered = false;
+        }
+
+        shared_effect->size     = size;
+        shared_effect->animated = effect_animate;
+        if (!shared_effect->rendered)
+        {
+            // title_height covers the whole source: compute every pixel, not a border.
+            shared_effect->source.step_effect(data, {0, 0, double(size.width), double(size.height)},
+                false, {FLT_MIN, FLT_MIN}, decor_color, shadow_color, effect_color,
+                size.height, 0, 0);
+            shared_effect->rendered = true;
+        }
+    } else
+    {
+        shared_effect.reset();
     }
 
     double radius = shadow_radius;
@@ -2530,7 +2638,39 @@ void smoke_t::step_effect(const wf::scene::render_instruction_t& data, wf::geome
             run_shader_region(advect2_program, border_region, wf::dimensions(rectangle));
         }
 
-        if (std::string(effect_type) != "none")
+        if (shared_effect)
+        {
+            // GPU-only centre crop with a uniform scale: never stretch X/Y separately.
+            GLint read_fb, draw_fb;
+            GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+            GLuint fb[2];
+            glGenFramebuffers(2, fb);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D, shared_effect->source.texture, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D, texture, 0);
+            auto size    = shared_effect->size;
+            double scale = std::min(size.width / rectangle.width, size.height / rectangle.height);
+            int width    = std::max(1, int(rectangle.width * scale));
+            int height   = std::max(1, int(rectangle.height * scale));
+            int x = (size.width - width) / 2, y = (size.height - height) / 2;
+            glDisable(GL_SCISSOR_TEST);
+            glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+            glBlitFramebuffer(x, y, x + width, y + height, 0, 0,
+                rectangle.width, rectangle.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb);
+            glDeleteFramebuffers(2, fb);
+            if (scissor)
+            {
+                glEnable(GL_SCISSOR_TEST);
+            }
+        } else if (std::string(effect_type) != "none")
         {
             GL_CALL(glUseProgram(render_program));
 
@@ -2570,8 +2710,8 @@ void smoke_t::step_effect(const wf::scene::render_instruction_t& data, wf::geome
             GL_CALL(glDeleteFramebuffers(1, &fb));
         }
 
-        if ((std::string(overlay_engine) == "rounded_corners") ||
-            (std::string(overlay_engine) == "beveled_glass"))
+        if (!shared_producer && ((std::string(overlay_engine) == "rounded_corners") ||
+                                 (std::string(overlay_engine) == "beveled_glass")))
         {
             GL_CALL(glUseProgram(render_overlay_program));
             GL_CALL(glUniform1i(1, title_height + border_size + radius * 2));
@@ -2616,6 +2756,11 @@ void smoke_t::render_effect(const wf::scene::render_instruction_t& data, wf::geo
 
 void smoke_t::effect_updated()
 {
+    if (shared_effect)
+    {
+        shared_effect->rendered = false;
+    }
+
     create_programs();
     wf::gles::run_in_context([&]
     {
