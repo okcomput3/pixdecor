@@ -2135,6 +2135,7 @@ void smoke_t::destroy_programs()
         GL_CALL(glDeleteProgram(render_program));
     }
 
+    frame_program.free_resources();
     if (render_overlay_program != GLuint(-1))
     {
         GL_CALL(glDeleteProgram(render_overlay_program));
@@ -2421,6 +2422,8 @@ void smoke_t::step_effect(const wf::scene::render_instruction_t& data, wf::geome
         return;
     }
 
+    frame_border = border_size + 2 * shadow_radius;
+    frame_top    = title_height + frame_border;
     double radius = shadow_radius;
     int diffuse_iterations = 2;
 
@@ -2597,10 +2600,162 @@ void smoke_t::step_effect(const wf::scene::render_instruction_t& data, wf::geome
     });
 }
 
+static const char *frame_vertex =
+    R"(#version 320 es
+uniform mat4 projection;
+uniform vec4 box;
+out vec2 uv;
+void main() {
+    uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    gl_Position = projection * vec4(box.xy + uv * box.zw, 0.0, 1.0);
+}
+)";
+
+static const char *frame_fragment =
+    R"(#version 320 es
+precision highp float;
+uniform highp sampler2D frame;
+uniform vec2 extent;
+uniform int border, top;
+uniform float radius, outerRadius;
+uniform bool frost;
+in vec2 uv;
+out vec4 color;
+
+bool inFrame(ivec2 p) {
+    return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, ivec2(extent))) &&
+        (p.x < border || p.y < top || p.x >= ivec2(extent).x - border || p.y >= ivec2(extent).y - border);
+}
+
+float noiseAt(vec2 p) {
+    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+
+// Signed distances from both frame contours, including the taller title bar.
+float boxDistance(vec2 pos, vec2 size, float r) {
+    vec2 q = abs(pos - size * 0.5) - size * 0.5 + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+vec2 frameDepth(vec2 pos) {
+    vec2 client = extent - vec2(2 * border, top + border);
+    return vec2(-boxDistance(pos, extent, outerRadius),
+        boxDistance(pos - vec2(border, top), client, radius));
+}
+
+// Opt2 applies the curved bevel before the frost filter.
+vec4 beveled(ivec2 p, vec2 depth) {
+    vec4 base = texelFetch(frame, p, 0);
+    float offset = min(2.0, float(border) * 0.25);
+    vec2 delta = abs(depth - offset);
+    float d = min(delta.x, delta.y);
+    float width = clamp(float(border / 2), 1.0, 8.0);
+    float glow = 1.0 - smoothstep(0.0, min(max(outerRadius, 1.0), width) + 1.0, d);
+    float shine = mix(0.78 * glow, 0.1, 1.0 - smoothstep(offset - 0.5, offset + 0.5, d));
+    // Keep the two ridges distinct when the border is only a few pixels wide.
+    float edge = min(depth.x, depth.y);
+    shine = mix(0.55 * (1.0 - smoothstep(0.5, 1.8, edge)), shine, smoothstep(4.0, 9.0, float(border)));
+    return vec4(clamp(base.rgb / max(base.a, 1.0 / 255.0) + shine, 0.0, 1.0), base.a);
+}
+
+vec4 frostedGlass(ivec2 p, vec2 depth) {
+    vec4 base = beveled(p, depth);
+    vec3 sum = base.rgb;
+    float count = 1.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = p + ivec2(x, y);
+            if ((x == 0 && y == 0) || !inFrame(q)) continue;
+            vec2 tapDepth = frameDepth(vec2(q) + 0.5);
+            if (tapDepth.x < 0.0) continue;
+            vec4 tap = beveled(q, tapDepth);
+            if (tap.a == 0.0) continue;
+            sum += tap.rgb;
+            count += 1.0;
+        }
+    }
+    vec2 st = vec2(p) / extent * 1200.0;
+    float n = mix(noiseAt(floor(st)), noiseAt(floor(st) + vec2(1, 0)), fract(st.x));
+    float crack = smoothstep(0.48, 0.52, n);
+    vec3 light = base.rgb + 1.6 * crack * base.rgb * (1.0 - base.rgb);
+    return vec4(clamp(mix(light, sum / count, 1.5), 0.0, 1.0) * base.a, base.a);
+}
+
+vec4 material(ivec2 p) {
+    return frost ? frostedGlass(p, frameDepth(vec2(p) + 0.5)) : texelFetch(frame, p, 0);
+}
+
+void main() {
+    ivec2 size = ivec2(extent);
+    ivec2 p = clamp(ivec2(uv * extent), ivec2(0), size - 1);
+    vec2 depth = frameDepth(vec2(p) + 0.5);
+    float outer = frost ? clamp(depth.x + 0.5, 0.0, 1.0) : 1.0;
+    if (outer == 0.0) discard;
+    if (inFrame(p)) {
+        color = material(p) * outer;
+        return;
+    }
+
+    float coverage = clamp(depth.y + 0.5, 0.0, 1.0);
+    if (coverage == 0.0 || radius <= 0.0 || border <= 0) discard;
+
+    // Extend already frosted rails along the same arc into the client corner.
+    ivec2 lo = ivec2(border, top), hi = size - border - 1;
+    vec2 inset = vec2(min(p - lo, hi - p)) + 0.5;
+    float d = depth.y + radius;
+    float reach = sqrt(max(0.0, d * d - (radius + 0.5) * (radius + 0.5)));
+    int k = clamp(int(floor(radius - reach)), 0, int(radius) - 1);
+    ivec2 signDir = mix(ivec2(-1), ivec2(1), lessThanEqual(p - lo, hi - p));
+    ivec2 origin = mix(hi, lo, greaterThan(signDir, ivec2(0)));
+    vec4 side = material(origin + signDir * ivec2(-1, k));
+    vec4 cap = material(origin + signDir * ivec2(k, -1));
+    float weight = smoothstep(0.0, 1.0, inset.x / (inset.x + inset.y));
+    color = mix(side, cap, weight) * coverage * outer;
+}
+)";
+
 void smoke_t::render_effect(const wf::scene::render_instruction_t& data, wf::geometry_t rectangle)
 {
     data.pass->custom_gles_subpass(data.target, [&]
     {
+        const bool frost = std::string(overlay_engine) == "frosted_glass";
+        if (frost || (inner_radius > 0))
+        {
+            if (!frame_program.get_program_id(wf::TEXTURE_TYPE_RGBA))
+            {
+                frame_program.set_simple(OpenGL::compile_program(frame_vertex, frame_fragment));
+            }
+
+            if (!frame_program.get_program_id(wf::TEXTURE_TYPE_RGBA))
+            {
+                return;
+            }
+
+            frame_program.use(wf::TEXTURE_TYPE_RGBA);
+            frame_program.uniformMatrix4f("projection",
+                wf::gles::render_target_orthographic_projection(data.target));
+            frame_program.uniform4f("box",
+                glm::vec4(rectangle.x, rectangle.y, rectangle.width, rectangle.height));
+            frame_program.uniform2f("extent", saved_width, saved_height);
+            frame_program.uniform1i("border", frame_border);
+            frame_program.uniform1i("top", frame_top);
+            frame_program.uniform1f("radius", inner_radius);
+            const int limit = std::min(saved_width, saved_height) / 2;
+            frame_program.uniform1f("outerRadius", std::min(int(rounded_corner_radius), limit));
+            frame_program.uniform1i("frost", frost);
+            frame_program.uniform1i("frame", 0);
+            GL_CALL(glActiveTexture(GL_TEXTURE0));
+            GL_CALL(glBindTexture(GL_TEXTURE_2D, texture));
+            GL_CALL(glEnable(GL_BLEND));
+            GL_CALL(glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA));
+            wf::gles::for_each_scissor_rect(data.target, data.damage, [] ()
+            {
+                GL_CALL(glDrawArrays(GL_TRIANGLE_STRIP, 0, 4));
+            });
+            frame_program.deactivate();
+            return;
+        }
+
         OpenGL::render_transformed_texture(wf::gles_texture_t{texture}, rectangle,
             wf::gles::render_target_orthographic_projection(data.target), glm::vec4{1},
             OpenGL::TEXTURE_TRANSFORM_INVERT_Y | OpenGL::RENDER_FLAG_CACHED);
